@@ -323,6 +323,44 @@ r := kafka.NewReader(kafka.ReaderConfig{
 })
 ```
 
+### Acknowledgments
+
+```ReadMessage``` commits the offset before the message is processed, so a
+crash mid-processing silently loses messages. ```FetchMessage``` with
+```CommitMessages``` gives control back, but leaves the program to track
+in-flight messages itself. ```AckReader``` sits in between: messages are
+delivered by ```FetchMessage``` and only committed after the program reports
+the outcome with ```Ack``` or ```Nack```.
+
+```go
+ar := kafka.NewAckReader(kafka.ReaderConfig{
+    Brokers: []string{"localhost:9092", "localhost:9093", "localhost:9094"},
+    GroupID: "consumer-group-id",
+    Topic:   "topic-A",
+})
+defer ar.Close()
+
+ctx := context.Background()
+for {
+    m, err := ar.FetchMessage(ctx)
+    if err != nil {
+        break
+    }
+    if err := process(m); err != nil {
+        ar.Nack(ctx, m) // redelivered by a later FetchMessage
+        continue
+    }
+    ar.Ack(ctx, m) // offset becomes eligible for committing
+}
+```
+
+Commits are not issued per message: acks are folded into a per-partition
+watermark (the highest offset such that all offsets before it were acked) and
+flushed in batches at ```CommitInterval```. A nacked message is redelivered
+without blocking the messages after it; only the committed offset waits at
+the hole until the message is finally acked. Because offsets are committed
+after processing, ```AckReader``` provides at-least-once delivery semantics.
+
 ## Writer [![GoDoc](https://godoc.org/github.com/segmentio/kafka-go?status.svg)](https://godoc.org/github.com/segmentio/kafka-go#Writer)
 
 To produce messages to Kafka, a program may use the low-level `Conn` API, but
