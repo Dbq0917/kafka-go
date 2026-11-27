@@ -17,12 +17,26 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go/protocol"
+	"github.com/segmentio/kafka-go/protocol/addoffsetstotxn"
+	"github.com/segmentio/kafka-go/protocol/addpartitionstotxn"
 	"github.com/segmentio/kafka-go/protocol/apiversions"
 	"github.com/segmentio/kafka-go/protocol/createtopics"
+	"github.com/segmentio/kafka-go/protocol/deletegroups"
+	"github.com/segmentio/kafka-go/protocol/describegroups"
+	"github.com/segmentio/kafka-go/protocol/endtxn"
 	"github.com/segmentio/kafka-go/protocol/findcoordinator"
+	heartbeatAPI "github.com/segmentio/kafka-go/protocol/heartbeat"
+	"github.com/segmentio/kafka-go/protocol/initproducerid"
+	"github.com/segmentio/kafka-go/protocol/joingroup"
+	"github.com/segmentio/kafka-go/protocol/leavegroup"
 	meta "github.com/segmentio/kafka-go/protocol/metadata"
+	"github.com/segmentio/kafka-go/protocol/offsetcommit"
+	"github.com/segmentio/kafka-go/protocol/offsetdelete"
+	"github.com/segmentio/kafka-go/protocol/offsetfetch"
 	"github.com/segmentio/kafka-go/protocol/saslauthenticate"
 	"github.com/segmentio/kafka-go/protocol/saslhandshake"
+	"github.com/segmentio/kafka-go/protocol/syncgroup"
+	"github.com/segmentio/kafka-go/protocol/txnoffsetcommit"
 	"github.com/segmentio/kafka-go/sasl"
 )
 
@@ -301,12 +315,78 @@ type connPool struct {
 	conns map[int32]*connGroup // data connections used for produce/fetch/etc...
 	ctrl  *connGroup           // control connections used for metadata requests
 	state atomic.Value         // cached cluster state
+	// Cache of the broker acting as coordinator for each consumer group or
+	// transactional id that requests were routed to. Entries are invalidated
+	// when a request fails to reach the cached broker, or when the broker
+	// reports that it is not the coordinator anymore.
+	coordinators sync.Map // map[coordinatorKey]int32
 }
 
 type connPoolState struct {
 	metadata *meta.Response   // last metadata response seen by the pool
 	err      error            // last error from metadata requests
 	layout   protocol.Cluster // cluster layout built from metadata response
+}
+
+// coordinatorKey identifies an entry in the coordinator cache of a connection
+// pool. The key type discriminates between consumer group coordinators and
+// transaction coordinators.
+type coordinatorKey struct {
+	keyType int8
+	key     string
+}
+
+// coordinatorCacheKey returns the cache key of the coordinator that the
+// request needs to be routed to, or false if the request is not sent to a
+// group or transaction coordinator.
+func coordinatorCacheKey(req Request) (coordinatorKey, bool) {
+	switch m := req.(type) {
+	case protocol.GroupMessage:
+		return coordinatorKey{
+			keyType: int8(CoordinatorKeyTypeConsumer),
+			key:     m.Group(),
+		}, true
+	case protocol.TransactionalMessage:
+		return coordinatorKey{
+			keyType: int8(CoordinatorKeyTypeTransaction),
+			key:     m.Transaction(),
+		}, true
+	}
+	return coordinatorKey{}, false
+}
+
+// coordinator returns the id of the broker acting as the coordinator for the
+// given key. The result of the FindCoordinator request is cached so that
+// subsequent requests to the same group or transaction coordinator do not
+// each pay for an extra round trip to the cluster.
+func (p *connPool) coordinator(ctx context.Context, key coordinatorKey, state connPoolState) (int32, error) {
+	if brokerID, ok := p.coordinators.Load(key); ok {
+		return brokerID.(int32), nil
+	}
+
+	r, err := p.sendRequest(ctx, &findcoordinator.Request{
+		Key:     key.key,
+		KeyType: key.keyType,
+	}, state).await(ctx)
+	if err != nil {
+		return -1, err
+	}
+
+	res := r.(*findcoordinator.Response)
+	if res.ErrorCode != 0 {
+		// Do not cache failed lookups (e.g. when the coordinator is still
+		// loading), the next request will attempt the resolution again.
+		return -1, Error(res.ErrorCode)
+	}
+
+	p.coordinators.Store(key, res.NodeID)
+	return res.NodeID, nil
+}
+
+// evictCoordinator drops the cached coordinator for the given key, forcing
+// the next request to resolve it again with a FindCoordinator request.
+func (p *connPool) evictCoordinator(key coordinatorKey) {
+	p.coordinators.Delete(key)
 }
 
 func (p *connPool) grabState() connPoolState {
@@ -669,7 +749,21 @@ func (p *connPool) grabClusterConn(ctx context.Context) (*conn, error) {
 }
 
 func (p *connPool) sendRequest(ctx context.Context, req Request, state connPoolState) promise {
+	res, key, coordinated := p.dispatch(ctx, req, state)
+	if coordinated {
+		return p.awaitCoordinated(ctx, req, key, res)
+	}
+	return res
+}
+
+// dispatch routes the request to the appropriate broker connection and
+// returns a promise of the response. When the request is routed to a group
+// or transaction coordinator, the cache key of that coordinator is returned
+// as well.
+func (p *connPool) dispatch(ctx context.Context, req Request, state connPoolState) (promise, coordinatorKey, bool) {
 	brokerID := int32(-1)
+
+	key, coordinated := coordinatorCacheKey(req)
 
 	switch m := req.(type) {
 	case protocol.BrokerMessage:
@@ -678,32 +772,29 @@ func (p *connPool) sendRequest(ctx context.Context, req Request, state connPoolS
 		// delegate the routing decision to each message type.
 		broker, err := m.Broker(state.layout)
 		if err != nil {
-			return reject(err)
+			return reject(err), key, coordinated
 		}
 		brokerID = broker.ID
 
 	case protocol.GroupMessage:
 		// Some requests are supposed to be sent to a group coordinator,
 		// look up which broker is currently the coordinator for the group
-		// so we can get a connection to that broker.
-		//
-		// TODO: should we cache the coordinator info?
-		p := p.sendRequest(ctx, &findcoordinator.Request{Key: m.Group()}, state)
-		r, err := p.await(ctx)
+		// so we can get a connection to that broker. The lookup is cached,
+		// and the cache entry is invalidated when the broker reports that it
+		// is not the coordinator for the group anymore.
+		id, err := p.coordinator(ctx, key, state)
 		if err != nil {
-			return reject(err)
+			return reject(err), key, coordinated
 		}
-		brokerID = r.(*findcoordinator.Response).NodeID
+		brokerID = id
+
 	case protocol.TransactionalMessage:
-		p := p.sendRequest(ctx, &findcoordinator.Request{
-			Key:     m.Transaction(),
-			KeyType: int8(CoordinatorKeyTypeTransaction),
-		}, state)
-		r, err := p.await(ctx)
+		// Same as group messages, but routed to the transaction coordinator.
+		id, err := p.coordinator(ctx, key, state)
 		if err != nil {
-			return reject(err)
+			return reject(err), key, coordinated
 		}
-		brokerID = r.(*findcoordinator.Response).NodeID
+		brokerID = id
 	}
 
 	var c *conn
@@ -714,7 +805,7 @@ func (p *connPool) sendRequest(ctx context.Context, req Request, state connPoolS
 		c, err = p.grabClusterConn(ctx)
 	}
 	if err != nil {
-		return reject(err)
+		return reject(err), key, coordinated
 	}
 
 	res := make(async, 1)
@@ -725,7 +816,158 @@ func (p *connPool) sendRequest(ctx context.Context, req Request, state connPoolS
 		res: res,
 	}
 
-	return res
+	return res, key, coordinated
+}
+
+// awaitCoordinated wraps the promise of a request sent to a group or
+// transaction coordinator, maintaining the coordinator cache: if the request
+// cannot be delivered, or if the broker responds that it is not the
+// coordinator anymore, the cache entry is invalidated and the request is
+// retried once against the freshly resolved coordinator.
+func (p *connPool) awaitCoordinated(ctx context.Context, req Request, key coordinatorKey, res promise) promise {
+	out := make(async, 1)
+
+	go func() {
+		r, err := res.await(ctx)
+
+		switch {
+		case err != nil:
+			// The request could not be delivered to the cached coordinator,
+			// the broker may have been restarted or decommissioned. Drop the
+			// cache entry so the next attempt resolves the coordinator again
+			// instead of retrying against the same dead broker.
+			if ctx.Err() == nil {
+				p.evictCoordinator(key)
+			}
+
+		case hasStaleCoordinatorError(r):
+			// The broker is not the coordinator for this group or transaction
+			// anymore (the coordinator moved, the broker restarted, or the
+			// group was deleted and recreated). Invalidate the cache entry and
+			// retry the request once against the freshly resolved coordinator
+			// rather than retrying in place against the stale address.
+			p.evictCoordinator(key)
+			res, _, _ := p.dispatch(ctx, req, p.grabState())
+			r, err = res.await(ctx)
+
+		default:
+			// Groups that were successfully deleted will be assigned a
+			// coordinator again if they get recreated; make sure the cache
+			// does not keep pointing at the previous one.
+			if resp, ok := r.(*deletegroups.Response); ok {
+				for _, g := range resp.Responses {
+					if g.ErrorCode == 0 {
+						p.evictCoordinator(coordinatorKey{
+							keyType: int8(CoordinatorKeyTypeConsumer),
+							key:     g.GroupID,
+						})
+					}
+				}
+			}
+		}
+
+		if err != nil {
+			out.reject(err)
+		} else {
+			out.resolve(r)
+		}
+	}()
+
+	return out
+}
+
+// hasStaleCoordinatorError reports whether the response carries an error
+// indicating that the broker it came from is not the coordinator for the
+// group or transaction anymore.
+func hasStaleCoordinatorError(res Response) bool {
+	isStale := func(code int16) bool {
+		return code == int16(NotCoordinatorForGroup) ||
+			code == int16(GroupCoordinatorNotAvailable)
+	}
+
+	switch r := res.(type) {
+	case *heartbeatAPI.Response:
+		return isStale(r.ErrorCode)
+	case *joingroup.Response:
+		return isStale(r.ErrorCode)
+	case *syncgroup.Response:
+		return isStale(r.ErrorCode)
+	case *leavegroup.Response:
+		if isStale(r.ErrorCode) {
+			return true
+		}
+		for _, m := range r.Members {
+			if isStale(m.ErrorCode) {
+				return true
+			}
+		}
+	case *offsetcommit.Response:
+		for _, t := range r.Topics {
+			for _, p := range t.Partitions {
+				if isStale(p.ErrorCode) {
+					return true
+				}
+			}
+		}
+	case *offsetfetch.Response:
+		if isStale(r.ErrorCode) {
+			return true
+		}
+		for _, t := range r.Topics {
+			for _, p := range t.Partitions {
+				if isStale(p.ErrorCode) {
+					return true
+				}
+			}
+		}
+	case *offsetdelete.Response:
+		if isStale(r.ErrorCode) {
+			return true
+		}
+		for _, t := range r.Topics {
+			for _, p := range t.Partitions {
+				if isStale(p.ErrorCode) {
+					return true
+				}
+			}
+		}
+	case *describegroups.Response:
+		for _, g := range r.Groups {
+			if isStale(g.ErrorCode) {
+				return true
+			}
+		}
+	case *deletegroups.Response:
+		for _, g := range r.Responses {
+			if isStale(g.ErrorCode) {
+				return true
+			}
+		}
+	case *txnoffsetcommit.Response:
+		for _, t := range r.Topics {
+			for _, p := range t.Partitions {
+				if isStale(p.ErrorCode) {
+					return true
+				}
+			}
+		}
+	case *addoffsetstotxn.Response:
+		return isStale(r.ErrorCode)
+	case *addpartitionstotxn.Response:
+		for _, t := range r.Results {
+			for _, p := range t.Results {
+				if isStale(p.ErrorCode) {
+					return true
+				}
+			}
+		}
+	case *endtxn.Response:
+		return isStale(r.ErrorCode)
+	case *initproducerid.Response:
+		return isStale(r.ErrorCode)
+	}
+
+	return false
 }
 
 func filterMetadataResponse(req *meta.Request, res *meta.Response) *meta.Response {
