@@ -75,6 +75,17 @@ type Reader struct {
 	lag     int64
 	closed  bool
 
+	// delivered tracks the highest offset (i.e. the next offset to consume)
+	// of every message that FetchMessage has handed back to the program for
+	// the current consumer group generation.  It represents the messages that
+	// have been "delivered but not yet committed": unlike messages that are
+	// merely buffered in r.msgs ("fetched but not delivered"), these offsets
+	// have to be committed when a generation ends to avoid reprocessing.
+	//
+	// The map is created lazily and only used when reading through a consumer
+	// group.  All access is synchronized on mutex.
+	delivered offsetStash
+
 	// Without a group subscription (when Reader.config.GroupID == ""),
 	// when errors occur, the Reader gets a synthetic readerMessage with
 	// a non-nil err set. With group subscriptions however, when an error
@@ -108,17 +119,76 @@ func (r *Reader) getTopics() []string {
 // async commits.
 func (r *Reader) useSyncCommits() bool { return r.config.CommitInterval == 0 }
 
-func (r *Reader) unsubscribe() {
+func (r *Reader) unsubscribe(gen *Generation) {
 	r.cancel()
 	r.join.Wait()
-	// it would be interesting to drain the r.msgs channel at this point since
-	// it will contain buffered messages for partitions that may not be
-	// re-assigned to this reader in the next consumer group generation.
-	// however, draining the channel could race with the client calling
-	// ReadMessage, which could result in messages delivered and/or committed
-	// with gaps in the offset.  for now, we will err on the side of caution and
-	// potentially have those messages be reprocessed in the next generation by
-	// another consumer to avoid such a race.
+
+	// Two distinct sets of messages exist at this point:
+	//
+	// 	- "fetched but not delivered": messages the child readers pulled from
+	// 	  Kafka and buffered in r.msgs that the program never received through
+	// 	  FetchMessage.  Nothing was handed to the business logic yet, so their
+	// 	  offsets must not be committed.  They are left in the channel and
+	// 	  discarded by FetchMessage once their generation version is stale; if
+	// 	  the partition moves to another member it will simply refetch them.
+	//
+	// 	- "delivered but not committed": messages FetchMessage returned to the
+	// 	  program whose offsets have not necessarily been committed yet.  These
+	// 	  are tracked in r.delivered and have to be flushed now, otherwise the
+	// 	  next owner of the partition would reprocess them.
+	//
+	// r.msgs is intentionally never drained here: draining it could race with
+	// a concurrent FetchMessage call and produce gaps in the delivered offsets.
+	// Flushing only r.delivered keeps the two ledgers independent.
+	r.flushDelivered(gen)
+}
+
+// recordDelivered records the highest delivered offset for the topic/partition
+// of msg.  The stored value is the next offset to consume (msg.Offset + 1).
+// Only messages read through a consumer group are tracked; standalone readers
+// manage their position locally and never commit to a group.
+func (r *Reader) recordDelivered(msg Message) {
+	if !r.useConsumerGroup() {
+		return
+	}
+
+	r.mutex.Lock()
+	if r.delivered == nil {
+		r.delivered = offsetStash{}
+	}
+	r.delivered.merge([]commit{makeCommit(msg)})
+	r.mutex.Unlock()
+}
+
+// flushDelivered commits the offsets that FetchMessage has handed to the
+// program for the ending generation.  It is the "delivered but not committed"
+// ledger, as opposed to the buffered-but-not-delivered messages which are
+// intentionally left out.
+//
+// The commit is issued directly against the generation instead of going through
+// the r.commits channel: the commit loop for this generation may have already
+// stopped by the time unsubscribe runs, and pushing onto the channel could
+// block.  A bounded number of attempts keeps the work inside the rebalance
+// budget so the member is not kicked out of the group for being too slow.
+func (r *Reader) flushDelivered(gen *Generation) {
+	if gen == nil {
+		return
+	}
+
+	r.mutex.Lock()
+	offsets := r.delivered
+	r.delivered = offsetStash{}
+	r.mutex.Unlock()
+
+	if len(offsets) == 0 {
+		return
+	}
+
+	if err := r.commitOffsetsWithRetry(gen, offsets, defaultCommitRetries); err != nil {
+		r.withErrorLogger(func(l Logger) {
+			l.Printf("failed to commit delivered offsets before leaving the generation: %v", err)
+		})
+	}
 }
 
 func (r *Reader) subscribe(allAssignments map[string][]PartitionAssignment) {
@@ -134,6 +204,7 @@ func (r *Reader) subscribe(allAssignments map[string][]PartitionAssignment) {
 	}
 
 	r.mutex.Lock()
+	r.delivered = offsetStash{}
 	r.start(offsets)
 	r.mutex.Unlock()
 
@@ -342,7 +413,7 @@ func (r *Reader) run(cg *ConsumerGroup) {
 			case <-r.stctx.Done():
 				// this will be the last loop because the reader is closed.
 			}
-			r.unsubscribe()
+			r.unsubscribe(gen)
 		})
 	}
 }
@@ -837,28 +908,42 @@ func (r *Reader) FetchMessage(ctx context.Context) (Message, error) {
 				return Message{}, io.EOF
 			}
 
-			if m.version >= version {
-				r.mutex.Lock()
-
-				switch {
-				case m.error != nil:
-				case version == r.version:
-					r.offset = m.message.Offset + 1
-					r.lag = m.watermark - r.offset
-				}
-
-				r.mutex.Unlock()
-
-				if errors.Is(m.error, io.EOF) {
-					// io.EOF is used as a marker to indicate that the stream
-					// has been closed, in case it was received from the inner
-					// reader we don't want to confuse the program and replace
-					// the error with io.ErrUnexpectedEOF.
-					m.error = io.ErrUnexpectedEOF
-				}
-
-				return m.message, m.error
+			// Messages buffered by child readers from a previous generation
+			// are "fetched but not delivered".  They were never handed to the
+			// program so their offsets must not be committed; drop them here
+			// and keep reading until a message from the current generation is
+			// available.  This avoids reprocessing buffered messages after a
+			// rebalance without racing the child readers on r.msgs.
+			if m.version < version {
+				continue
 			}
+
+			r.mutex.Lock()
+
+			switch {
+			case m.error != nil:
+			case version == r.version:
+				r.offset = m.message.Offset + 1
+				r.lag = m.watermark - r.offset
+			}
+
+			r.mutex.Unlock()
+
+			if errors.Is(m.error, io.EOF) {
+				// io.EOF is used as a marker to indicate that the stream
+				// has been closed, in case it was received from the inner
+				// reader we don't want to confuse the program and replace
+				// the error with io.ErrUnexpectedEOF.
+				m.error = io.ErrUnexpectedEOF
+			}
+
+			// Only real messages handed to the program enter the delivered
+			// ledger; synthetic error markers carry no offset to commit.
+			if m.error == nil {
+				r.recordDelivered(m.message)
+			}
+
+			return m.message, m.error
 		}
 	}
 }

@@ -1996,3 +1996,235 @@ func testReaderTopicRecreated(t *testing.T, ctx context.Context, r *Reader) {
 	_, err = r.ReadMessage(ctx)
 	require.ErrorIs(t, err, OffsetOutOfRange)
 }
+
+// newGroupTestReader builds a consumer-group-backed Reader without spinning up
+// the consumer group machinery, so the rebalance bookkeeping can be exercised
+// in isolation.  Its message channel and version are initialized as if a first
+// generation had just been subscribed.
+func newGroupTestReader(queueCapacity int) *Reader {
+	if queueCapacity == 0 {
+		queueCapacity = 10
+	}
+	return &Reader{
+		config: ReaderConfig{
+			GroupID:       "test-group",
+			Topic:         "test-topic",
+			QueueCapacity: queueCapacity,
+		},
+		msgs:     make(chan readerMessage, queueCapacity),
+		commits:  make(chan commitRequest, queueCapacity),
+		runError: make(chan error),
+		stctx:    context.Background(),
+		version:  1,
+		stats:    &readerStats{},
+		cancel:   func() {},
+	}
+}
+
+func testMessage(topic string, partition int, offset int64) Message {
+	return Message{
+		Topic:     topic,
+		Partition: partition,
+		Offset:    offset,
+		Key:       []byte("key"),
+		Value:     []byte("value"),
+	}
+}
+
+// TestFetchMessageSkipsStaleGenerationMessages verifies that messages buffered
+// by child readers of a previous generation ("fetched but not delivered") are
+// dropped instead of being handed to the program after a rebalance.
+func TestFetchMessageSkipsStaleGenerationMessages(t *testing.T) {
+	t.Parallel()
+
+	r := newGroupTestReader(10)
+
+	// stale message produced by a child reader from generation 1, sitting in
+	// the buffer when the partition was revoked.
+	r.msgs <- readerMessage{
+		version: 1,
+		message: testMessage("test-topic", 0, 0),
+	}
+	// current generation message that must still be delivered.
+	r.msgs <- readerMessage{
+		version: 2,
+		message: testMessage("test-topic", 0, 1),
+	}
+	r.version = 2
+
+	msg, err := r.FetchMessage(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if msg.Offset != 1 {
+		t.Fatalf("expected current generation message at offset 1, got offset %d", msg.Offset)
+	}
+
+	// only the delivered, current-generation message must be tracked.
+	r.mutex.Lock()
+	got := r.delivered["test-topic"][0]
+	r.mutex.Unlock()
+
+	if got != 2 {
+		t.Fatalf("expected delivered offset 2 (offset 1 + 1), got %d", got)
+	}
+}
+
+// TestFetchMessageRecordsDeliveredOffsets verifies the delivered ledger keeps
+// the highest next-offset per topic/partition, mirroring offsetStash semantics.
+func TestFetchMessageRecordsDeliveredOffsets(t *testing.T) {
+	t.Parallel()
+
+	r := newGroupTestReader(10)
+
+	r.msgs <- readerMessage{version: 1, message: testMessage("test-topic", 0, 4)}
+	r.msgs <- readerMessage{version: 1, message: testMessage("test-topic", 0, 9)}
+	r.msgs <- readerMessage{version: 1, message: testMessage("test-topic", 1, 2)}
+
+	for i := 0; i < 3; i++ {
+		if _, err := r.FetchMessage(context.Background()); err != nil {
+			t.Fatalf("unexpected error on fetch %d: %v", i, err)
+		}
+	}
+
+	r.mutex.Lock()
+	delivered := r.delivered
+	r.mutex.Unlock()
+
+	expected := offsetStash{
+		"test-topic": {
+			0: 10,
+			1: 3,
+		},
+	}
+	if !reflect.DeepEqual(expected, delivered) {
+		t.Fatalf("expected delivered ledger %v, got %v", expected, delivered)
+	}
+}
+
+// TestUnsubscribeCommitsDeliveredOffsets verifies that ending a generation
+// flushes the "delivered but not committed" ledger to the coordinator so the
+// next owner does not reprocess those messages.
+func TestUnsubscribeCommitsDeliveredOffsets(t *testing.T) {
+	t.Parallel()
+
+	var committed map[string]map[int]int64
+	var commitCount int
+
+	gen := &Generation{
+		GroupID: "test-group",
+		conn: mockCoordinator{
+			offsetCommitFunc: func(req offsetCommitRequestV2) (offsetCommitResponseV2, error) {
+				commitCount++
+				committed = map[string]map[int]int64{}
+				for _, topic := range req.Topics {
+					committed[topic.Topic] = map[int]int64{}
+					for _, p := range topic.Partitions {
+						committed[topic.Topic][int(p.Partition)] = p.Offset
+					}
+				}
+				return offsetCommitResponseV2{}, nil
+			},
+		},
+		done:     make(chan struct{}),
+		log:      func(func(Logger)) {},
+		logError: func(func(Logger)) {},
+		joined:   make(chan struct{}),
+	}
+
+	r := newGroupTestReader(10)
+
+	// emulate messages already handed to the program.
+	r.recordDelivered(testMessage("test-topic", 0, 6))
+	r.recordDelivered(testMessage("test-topic", 1, 3))
+
+	// a buffered, never-delivered message must not influence the commit.
+	r.msgs <- readerMessage{version: 1, message: testMessage("test-topic", 0, 100)}
+
+	r.unsubscribe(gen)
+
+	if commitCount != 1 {
+		t.Fatalf("expected a single commit, got %d", commitCount)
+	}
+
+	expected := map[string]map[int]int64{
+		"test-topic": {
+			0: 7,
+			1: 4,
+		},
+	}
+	if !reflect.DeepEqual(expected, committed) {
+		t.Fatalf("expected committed offsets %v, got %v", expected, committed)
+	}
+
+	// the ledger is reset so nothing carries over to the next generation.
+	r.mutex.Lock()
+	leftover := len(r.delivered)
+	r.mutex.Unlock()
+	if leftover != 0 {
+		t.Fatalf("expected delivered ledger to be reset, got %d entries", leftover)
+	}
+}
+
+// TestUnsubscribeWithoutGenerationSkipsCommit ensures the flush is a no-op when
+// no generation is available (e.g. standalone reader teardown) and never blocks.
+func TestUnsubscribeWithoutGenerationSkipsCommit(t *testing.T) {
+	t.Parallel()
+
+	r := newGroupTestReader(10)
+	r.recordDelivered(testMessage("test-topic", 0, 6))
+
+	done := make(chan struct{})
+	go func() {
+		r.unsubscribe(nil)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unsubscribe blocked without a generation")
+	}
+}
+
+// TestFlushDeliveredRetriesAndReportsError ensures a failing final commit is
+// retried the bounded number of times and surfaces through the error logger
+// instead of hanging the rebalance.
+func TestFlushDeliveredRetriesAndReportsError(t *testing.T) {
+	t.Parallel()
+
+	var attempts int
+	gen := &Generation{
+		GroupID: "test-group",
+		conn: mockCoordinator{
+			offsetCommitFunc: func(offsetCommitRequestV2) (offsetCommitResponseV2, error) {
+				attempts++
+				return offsetCommitResponseV2{}, io.EOF
+			},
+		},
+		done:     make(chan struct{}),
+		log:      func(func(Logger)) {},
+		logError: func(func(Logger)) {},
+		joined:   make(chan struct{}),
+	}
+
+	r := newGroupTestReader(10)
+	r.recordDelivered(testMessage("test-topic", 0, 6))
+
+	done := make(chan struct{})
+	go func() {
+		r.flushDelivered(gen)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("flushDelivered blocked past the retry budget")
+	}
+
+	if attempts != defaultCommitRetries {
+		t.Fatalf("expected %d commit attempts, got %d", defaultCommitRetries, attempts)
+	}
+}
