@@ -88,6 +88,19 @@ type ProduceRequest struct {
 	// a transaction.
 	TransactionalID string
 
+	// ProducerID and ProducerEpoch identify the idempotent producer session
+	// used when writing the records. Leaving ProducerID negative disables
+	// idempotence for the request, in which case the records are encoded with
+	// the default -1 producer id, epoch and base sequence.
+	//
+	// When idempotence is enabled, BaseSequence is the producer sequence number
+	// of the first record in the request; subsequent records carry consecutive
+	// sequence numbers. The broker uses the (ProducerID, Partition, Sequence)
+	// tuple to discard duplicate records on retries.
+	ProducerID    int64
+	ProducerEpoch int16
+	BaseSequence  int32
+
 	// The sequence of records to produce to the topic partition.
 	Records RecordReader
 
@@ -145,7 +158,23 @@ type ProduceResponse struct {
 func (c *Client) Produce(ctx context.Context, req *ProduceRequest) (*ProduceResponse, error) {
 	attributes := protocol.Attributes(req.Compression) & 0x7
 
-	m, err := c.roundTrip(ctx, req.Addr, &produceAPI.Request{
+	recordSet := protocol.RecordSet{
+		Attributes: attributes,
+		Records:    req.Records,
+		// Default to the non-idempotent representation. The negative
+		// producer ID makes the record batch encode -1 for the producer id,
+		// epoch and base sequence even though the Go zero value is zero.
+		ProducerID:    -1,
+		ProducerEpoch: -1,
+		BaseSequence:  -1,
+	}
+	if req.ProducerID >= 0 {
+		recordSet.ProducerID = req.ProducerID
+		recordSet.ProducerEpoch = req.ProducerEpoch
+		recordSet.BaseSequence = req.BaseSequence
+	}
+
+	produceReq := &produceAPI.Request{
 		TransactionalID: req.TransactionalID,
 		Acks:            int16(req.RequiredAcks),
 		Timeout:         c.timeoutMs(ctx, defaultProduceTimeout),
@@ -153,13 +182,12 @@ func (c *Client) Produce(ctx context.Context, req *ProduceRequest) (*ProduceResp
 			Topic: req.Topic,
 			Partitions: []produceAPI.RequestPartition{{
 				Partition: int32(req.Partition),
-				RecordSet: protocol.RecordSet{
-					Attributes: attributes,
-					Records:    req.Records,
-				},
+				RecordSet: recordSet,
 			}},
 		}},
-	})
+	}
+
+	m, err := c.roundTrip(ctx, req.Addr, produceReq)
 
 	switch {
 	case err == nil:

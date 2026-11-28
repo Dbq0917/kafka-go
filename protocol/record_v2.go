@@ -155,8 +155,11 @@ func (rs *RecordSet) readFromVersion2(d *decoder) error {
 	}
 
 	*rs = RecordSet{
-		Version:    magicByte,
-		Attributes: Attributes(attributes),
+		Version:       magicByte,
+		Attributes:    Attributes(attributes),
+		ProducerID:    producerID,
+		ProducerEpoch: producerEpoch,
+		BaseSequence:  baseSequence,
 		Records: &optimizedRecordReader{
 			records: records,
 			headers: headers,
@@ -202,9 +205,9 @@ func (rs *RecordSet) writeToVersion2(buffer *pageBuffer, bufferOffset int64) err
 	e.writeInt32(0)                    // placeholder for lastOffsetDelta     | 23 +4
 	e.writeInt64(0)                    // placeholder for firstTimestamp      | 27 +8
 	e.writeInt64(0)                    // placeholder for maxTimestamp        | 35 +8
-	e.writeInt64(-1)                   // producer id                         | 43 +8
-	e.writeInt16(-1)                   // producer epoch                      | 51 +2
-	e.writeInt32(-1)                   // base sequence                       | 53 +4
+	e.writeInt64(rs.producerID())      // producer id                         | 43 +8
+	e.writeInt16(rs.producerEpoch())   // producer epoch                      | 51 +2
+	e.writeInt32(rs.baseSequence())    // base sequence                       | 53 +4
 	e.writeInt32(0)                    // placeholder for numRecords          | 57 +4
 
 	var compressor io.WriteCloser

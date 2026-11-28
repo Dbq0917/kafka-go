@@ -103,6 +103,22 @@ type RecordSet struct {
 	// the set.
 	Attributes Attributes
 
+	// ProducerID, ProducerEpoch and BaseSequence identify the idempotent
+	// producer session that the record set is part of.
+	//
+	// A negative ProducerID is interpreted as "not set": all three fields are
+	// then encoded as -1 on the wire, which is the representation used by
+	// non-idempotent producers and keeps the message format backward compatible.
+	// Note that a producer ID of zero is a valid value assigned by the broker,
+	// so -1 rather than zero has to be used as the sentinel. ProducerEpoch and
+	// BaseSequence may legitimately be zero once a session exists.
+	//
+	// These fields only have an effect when the record set is written using the
+	// version 2 message format.
+	ProducerID    int64
+	ProducerEpoch int16
+	BaseSequence  int32
+
 	// A reader exposing the sequence of records.
 	//
 	// When reading a RecordSet from an io.Reader, the Records field will be a
@@ -213,6 +229,9 @@ func (rs *RecordSet) ReadFrom(r io.Reader) (int64, error) {
 		}
 
 		rs.Attributes |= tmp.Attributes
+		rs.ProducerID = tmp.ProducerID
+		rs.ProducerEpoch = tmp.ProducerEpoch
+		rs.BaseSequence = tmp.BaseSequence
 
 		if tmp.Records != nil {
 			stream.Records = append(stream.Records, tmp.Records)
@@ -290,6 +309,30 @@ func (rs *RecordSet) WriteTo(w io.Writer) (int64, error) {
 	}
 
 	return n, nil
+}
+
+// producerID returns the producer ID to encode in a version 2 record batch.
+// When no idempotent session is attached every producer field is encoded as
+// -1 on the wire.
+func (rs *RecordSet) producerID() int64 {
+	if rs.ProducerID < 0 {
+		return -1
+	}
+	return rs.ProducerID
+}
+
+func (rs *RecordSet) producerEpoch() int16 {
+	if rs.ProducerID < 0 {
+		return -1
+	}
+	return rs.ProducerEpoch
+}
+
+func (rs *RecordSet) baseSequence() int32 {
+	if rs.ProducerID < 0 {
+		return -1
+	}
+	return rs.BaseSequence
 }
 
 // RawRecordSet represents a record set for a RawProduce request. The record set is

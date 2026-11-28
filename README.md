@@ -335,6 +335,7 @@ to use in most cases as it provides additional features:
 - Asynchronous cancellation using contexts.
 - Flushing of pending messages on close to support graceful shutdowns.
 - Creation of a missing topic before publishing a message. *Note!* it was the default behaviour up to the version `v0.4.30`.
+- Idempotent writes, so retried batches are deduplicated by the broker and never create duplicates.
 
 ```go
 // make a writer that produces to topic-A, using the least-bytes distribution
@@ -364,6 +365,28 @@ if err != nil {
 
 if err := w.Close(); err != nil {
     log.Fatal("failed to close writer:", err)
+}
+```
+
+### Idempotent writes
+
+Set `Idempotent: true` on the writer to enable the kafka idempotent producer.
+The writer then acquires a producer ID once through `InitProducerId` and tags
+every record with a per-partition producer sequence number. The broker
+deduplicates on the (producer ID, partition, sequence) tuple, so a batch whose
+acknowledgement is lost and gets retried is stored exactly once.
+
+The sequence numbers are attached to the batches the writer already sends, so
+there is no extra round trip per record or per batch (only the one-time
+`InitProducerId` call). Sequence state is tracked independently for every
+partition, and `RequiredAcks` is upgraded to `RequireAll` when needed because
+idempotence relies on broker acknowledgements.
+
+```go
+w := &kafka.Writer{
+	Addr:       kafka.TCP("localhost:9092"),
+	Topic:      "topic-A",
+	Idempotent: true,
 }
 ```
 

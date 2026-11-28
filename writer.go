@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -200,11 +201,43 @@ type Writer struct {
 	// AllowAutoTopicCreation notifies writer to create topic if missing.
 	AllowAutoTopicCreation bool
 
+	// Idempotent configures the writer to produce messages using the kafka
+	// idempotent producer semantics.
+	//
+	// When enabled, the writer initializes a producer session (a producer ID
+	// and epoch) through the InitProducerId API on the first write, and tags
+	// every record with a monotonically increasing per-partition sequence
+	// number. The broker deduplicates records based on the producer ID and
+	// sequence number, so retrying a batch whose acknowledgement was lost (for
+	// example because of a network timeout) cannot create duplicates even when
+	// the broker had in fact persisted the records.
+	//
+	// Idempotence does not add a network round trip per record or per batch:
+	// the producer session is initialized once and the sequence numbers are
+	// attached to the record batches that the writer already sends. The
+	// sequence state is maintained independently for every partition, so the
+	// guarantee holds across all partitions the writer produces to.
+	//
+	// The writer requires acks to be enabled to use idempotence; RequiredAcks
+	// is automatically upgraded to RequireAll when this flag is set.
+	//
+	// Defaults to false.
+	Idempotent bool
+
 	// Manages the current set of partition-topic writers.
 	group   sync.WaitGroup
 	mutex   sync.Mutex
 	closed  bool
 	writers map[topicPartition]*partitionWriter
+
+	// State of the idempotent producer session shared by every partition
+	// writer. producerMu guards the fields below; the session is lazily
+	// initialized by a single goroutine on the first write and may be
+	// re-initialized when the broker reports an unknown producer ID.
+	producerMu    sync.Mutex
+	producerReady bool
+	producerID    int64
+	producerEpoch int16
 
 	// writer stats are all made of atomic values, no need for synchronization.
 	// Use a pointer to ensure 64-bit alignment of the values. The once value is
@@ -730,15 +763,78 @@ func (w *Writer) produce(key topicPartition, batch *writeBatch) (*ProduceRespons
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	return w.client(timeout).Produce(ctx, &ProduceRequest{
+	requiredAcks := w.RequiredAcks
+	if w.Idempotent && requiredAcks == RequireNone {
+		// Idempotence relies on broker acknowledgements to decide whether a
+		// batch was persisted, so fire-and-forget writes cannot be used.
+		requiredAcks = RequireAll
+	}
+
+	req := &ProduceRequest{
 		Partition:    int(key.partition),
 		Topic:        key.topic,
-		RequiredAcks: w.RequiredAcks,
+		RequiredAcks: requiredAcks,
 		Compression:  w.Compression,
 		Records: &writerRecords{
 			msgs: batch.msgs,
 		},
+	}
+
+	if batch.producerID >= 0 {
+		req.ProducerID = batch.producerID
+		req.ProducerEpoch = batch.producerEpoch
+		req.BaseSequence = batch.baseSequence
+	}
+
+	return w.client(timeout).Produce(ctx, req)
+}
+
+// initProducer lazily initializes the idempotent producer session of the
+// writer by calling InitProducerId on the cluster. The session is shared by
+// all the partition writers, which is safe because a single producer ID can
+// produce to every partition of a topic.
+//
+// A nil transactional ID is sent: the broker then hands out an ephemeral
+// producer ID that is not tied to a transaction coordinator, so the request
+// can be served by any broker and does not require the transaction machinery.
+func (w *Writer) initProducer() error {
+	w.producerMu.Lock()
+	defer w.producerMu.Unlock()
+
+	if w.producerReady {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), w.writeTimeout())
+	defer cancel()
+
+	res, err := w.client(w.writeTimeout()).InitProducerID(ctx, &InitProducerIDRequest{
+		Addr: w.Addr,
 	})
+	if err != nil {
+		return err
+	}
+	if res.Error != nil {
+		return res.Error
+	}
+
+	w.producerID = int64(res.Producer.ProducerID)
+	w.producerEpoch = int16(res.Producer.ProducerEpoch)
+	w.producerReady = true
+	return nil
+}
+
+// resetProducer discards the current idempotent producer session so that the
+// next write initializes a new one. It is used when the broker reports that it
+// no longer knows the producer ID (for example because its state was deleted),
+// in which case the sequence numbers have to restart from zero under a fresh
+// producer ID.
+func (w *Writer) resetProducer() {
+	w.producerMu.Lock()
+	w.producerReady = false
+	w.producerID = -1
+	w.producerEpoch = -1
+	w.producerMu.Unlock()
 }
 
 func (w *Writer) partitions(ctx context.Context, topic string) (int, error) {
@@ -996,6 +1092,17 @@ type partitionWriter struct {
 	// reference to the writer that owns this batch. Used for the produce logic
 	// as well as stat tracking
 	w *Writer
+
+	// Per-partition producer sequence state for idempotent writes.
+	//
+	// nextSequence is the sequence number that will be assigned to the first
+	// message of the next batch. It is only read and written from
+	// writeBatches, which processes the batches of a partition sequentially, so
+	// no extra synchronization is required. The sequence numbers therefore
+	// remain contiguous even when batches are retried after a failure.
+	// nextSequence is tracked as int64 to detect overflow of the int32
+	// producer sequence space without risking wrap-around mid computation.
+	nextSequence int64
 }
 
 func newPartitionWriter(w *Writer, key topicPartition) *partitionWriter {
@@ -1107,8 +1214,54 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 	var res *ProduceResponse
 	var err error
 	key := ptw.meta
+	attempts := 0
 	for attempt, maxAttempts := 0, ptw.w.maxAttempts(); attempt < maxAttempts; attempt++ {
-		if attempt != 0 {
+		if ptw.w.Idempotent {
+			// Lazily initialize the shared producer session and stamp the
+			// batch with the session and the next sequence number for this
+			// partition. This runs inside the retry loop: when the broker
+			// forgets the producer ID the session gets reset below and is
+			// re-initialized here, while the batch keeps its sequence number
+			// relative to the fresh session.
+			if initErr := ptw.w.initProducer(); initErr != nil {
+				err = initErr
+				if !isTemporary(err) && !isTransientNetworkError(err) {
+					break
+				}
+				ptw.backoff(attempts, key)
+				attempts++
+				continue
+			}
+
+			if ptw.nextSequence+int64(len(batch.msgs)) > math.MaxInt32 {
+				// The int32 producer sequence space is exhausted for this
+				// session. Acquire a fresh producer ID and restart sequence
+				// numbers from zero under the new session.
+				ptw.w.resetProducer()
+				if initErr := ptw.w.initProducer(); initErr != nil {
+					err = initErr
+					if !isTemporary(err) && !isTransientNetworkError(err) {
+						break
+					}
+					ptw.backoff(attempts, key)
+					attempts++
+					continue
+				}
+				ptw.nextSequence = 0
+			}
+
+			ptw.w.producerMu.Lock()
+			pid, epoch := ptw.w.producerID, ptw.w.producerEpoch
+			ptw.w.producerMu.Unlock()
+
+			if batch.producerID < 0 || batch.producerID != pid {
+				batch.producerID = pid
+				batch.producerEpoch = epoch
+				batch.baseSequence = int32(ptw.nextSequence)
+			}
+		}
+
+		if attempts != 0 {
 			stats.retries.observe(1)
 			// TODO: should there be a way to asynchronously cancel this
 			// operation?
@@ -1120,11 +1273,7 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 			//   guarantees to abort, but may be better to avoid long wait times
 			//   on close.
 			//
-			delay := backoff(attempt, ptw.w.writeBackoffMin(), ptw.w.writeBackoffMax())
-			ptw.w.withLogger(func(log Logger) {
-				log.Printf("backing off %s writing %d messages to %s (partition: %d)", delay, len(batch.msgs), key.topic, key.partition)
-			})
-			time.Sleep(delay)
+			ptw.backoff(attempts, key)
 		}
 
 		ptw.w.withLogger(func(log Logger) {
@@ -1132,6 +1281,7 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 		})
 
 		start := time.Now()
+		attempts++
 		res, err = ptw.w.produce(key, batch)
 
 		stats.writes.observe(1)
@@ -1150,6 +1300,23 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 		}
 
 		if err == nil {
+			if ptw.w.Idempotent {
+				// The whole batch is now acknowledged: its sequence numbers
+				// are consumed and the next batch starts after them.
+				ptw.advanceSequence(batch)
+			}
+			break
+		}
+
+		// The broker persisted the batch but the acknowledgement was lost, or
+		// a retry carried a sequence number it had already accepted. Either way
+		// the records are stored exactly once, so treat this as success and
+		// consume the sequence numbers.
+		if errors.Is(err, DuplicateSequenceNumber) {
+			err = nil
+			if ptw.w.Idempotent {
+				ptw.advanceSequence(batch)
+			}
 			break
 		}
 
@@ -1158,6 +1325,20 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 		ptw.w.withErrorLogger(func(log Logger) {
 			log.Printf("error writing messages to %s (partition %d, attempt %d): %s", key.topic, key.partition, attempt, err)
 		})
+
+		// The broker lost track of the producer ID (for example because its
+		// state expired or the partition leader changed). A fresh producer ID
+		// has to be acquired and the sequence numbers restart from zero for the
+		// new session. The in-flight batch is retried, not duplicated, because
+		// records from the dead session were either never persisted or are
+		// rolled back.
+		if errors.Is(err, UnknownProducerId) && ptw.w.Idempotent {
+			ptw.w.resetProducer()
+			batch.producerID = -1
+			batch.producerEpoch = -1
+			ptw.nextSequence = 0
+			continue
+		}
 
 		if !isTemporary(err) && !isTransientNetworkError(err) {
 			break
@@ -1184,6 +1365,23 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 	batch.complete(err)
 }
 
+// backoff sleeps for the delay computed for a failed produce attempt and logs
+// it through the writer's logger.
+func (ptw *partitionWriter) backoff(attempt int, key topicPartition) {
+	delay := backoff(attempt, ptw.w.writeBackoffMin(), ptw.w.writeBackoffMax())
+	ptw.w.withLogger(func(log Logger) {
+		log.Printf("backing off %s writing messages to %s (partition: %d)", delay, key.topic, key.partition)
+	})
+	time.Sleep(delay)
+}
+
+// advanceSequence marks the sequence numbers carried by an acknowledged
+// batch as consumed, advancing the per-partition sequence counter past them.
+// It is only used for idempotent writes.
+func (ptw *partitionWriter) advanceSequence(batch *writeBatch) {
+	ptw.nextSequence = int64(batch.baseSequence) + int64(len(batch.msgs))
+}
+
 func (ptw *partitionWriter) close() {
 	ptw.mutex.Lock()
 	defer ptw.mutex.Unlock()
@@ -1207,14 +1405,26 @@ type writeBatch struct {
 	done  chan struct{}
 	timer *time.Timer
 	err   error // result of the batch completion
+
+	// Idempotent producer metadata attached to the batch. The producer ID is
+	// negative when the writer does not use idempotence, in which case the
+	// other fields are ignored. baseSequence is the producer sequence number
+	// of the first message in the batch; the whole batch is re-sent with the
+	// same values on every attempt so the broker can deduplicate it.
+	producerID    int64
+	producerEpoch int16
+	baseSequence  int32
 }
 
 func newWriteBatch(now time.Time, timeout time.Duration) *writeBatch {
 	return &writeBatch{
-		time:  now,
-		ready: make(chan struct{}),
-		done:  make(chan struct{}),
-		timer: time.NewTimer(timeout),
+		time:          now,
+		ready:         make(chan struct{}),
+		done:          make(chan struct{}),
+		timer:         time.NewTimer(timeout),
+		producerID:    -1,
+		producerEpoch: -1,
+		baseSequence:  -1,
 	}
 }
 
